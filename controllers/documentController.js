@@ -1,0 +1,130 @@
+const fs = require('fs');
+const path = require('path');
+const DocumentModel = require('../models/documentModel');
+const CustomerModel = require('../models/customerModel');
+const NotificationService = require('../services/notificationService');
+
+const DocumentController = {
+  async list(req, res, next) {
+    try {
+      const docs = await DocumentModel.findAll({
+        customer_id: req.query.customer_id,
+        category: req.query.category,
+        sub_type: req.query.sub_type,
+        status: req.query.status
+      });
+      res.json({ success: true, count: docs.length, data: docs });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async getById(req, res, next) {
+    try {
+      const doc = await DocumentModel.findById(req.params.id);
+      if (!doc) {
+        return res.status(404).json({ success: false, message: 'Document not found' });
+      }
+      return res.json({ success: true, data: doc });
+    } catch (err) {
+      return next(err);
+    }
+  },
+
+  async upload(req, res, next) {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ success: false, message: 'PDF file is required (field: file)' });
+      }
+
+      const customer = await CustomerModel.findById(req.body.customer_id);
+      if (!customer) {
+        fs.unlink(req.file.path, () => {});
+        return res.status(404).json({ success: false, message: 'Customer not found' });
+      }
+
+      const doc = await DocumentModel.create({
+        customer_id: customer.id,
+        document_name: req.body.document_name || req.file.originalname,
+        category: req.body.category || 'Others',
+        sub_type: req.body.sub_type || null,
+        file_name: req.file.originalname,
+        file_path: req.file.path,
+        file_size: req.file.size,
+        upload_date: req.body.upload_date,
+        expiry_date: req.body.expiry_date || null,
+        version: req.body.version || '1.0',
+        remarks: req.body.remarks || null,
+        uploaded_by: req.body.uploaded_by || 'Admin',
+        ai_index_status: 'Indexed',
+        status: req.body.status || 'Available'
+      });
+
+      await NotificationService.notifyCustomer({
+        customerId: customer.id,
+        eventType: 'DOCUMENT_UPLOADED',
+        title: 'New Document Uploaded',
+        message: `Your document "${doc.document_name}" (v${doc.version}) has been uploaded.`
+      });
+
+      return res.status(201).json({ success: true, data: doc });
+    } catch (err) {
+      await NotificationService.notifyAdmin({
+        customerId: req.body.customer_id || null,
+        eventType: 'DOCUMENT_UPLOAD_FAILED',
+        title: 'Document Upload Failed',
+        message: `Failed to upload document: ${err.message}`
+      }).catch(() => {});
+      return next(err);
+    }
+  },
+
+  async download(req, res, next) {
+    try {
+      const doc = await DocumentModel.findById(req.params.id);
+      if (!doc) {
+        return res.status(404).json({ success: false, message: 'Document not found' });
+      }
+
+      const absolutePath = path.resolve(doc.file_path);
+      if (!fs.existsSync(absolutePath)) {
+        return res.status(404).json({ success: false, message: 'PDF file missing from storage' });
+      }
+
+      await CustomerModel.touchLastDownload(doc.customer_id);
+      return res.download(absolutePath, doc.file_name);
+    } catch (err) {
+      return next(err);
+    }
+  },
+
+  async update(req, res, next) {
+    try {
+      const updated = await DocumentModel.update(req.params.id, req.body);
+      if (!updated) {
+        return res.status(404).json({ success: false, message: 'Document not found' });
+      }
+      return res.json({ success: true, data: updated });
+    } catch (err) {
+      return next(err);
+    }
+  },
+
+  async remove(req, res, next) {
+    try {
+      const doc = await DocumentModel.findById(req.params.id);
+      if (!doc) {
+        return res.status(404).json({ success: false, message: 'Document not found' });
+      }
+      await DocumentModel.remove(req.params.id);
+      if (doc.file_path && fs.existsSync(doc.file_path)) {
+        fs.unlink(doc.file_path, () => {});
+      }
+      return res.json({ success: true, message: 'Document deleted successfully' });
+    } catch (err) {
+      return next(err);
+    }
+  }
+};
+
+module.exports = DocumentController;

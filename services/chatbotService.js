@@ -1,0 +1,445 @@
+const env = require('../config/env');
+const CustomerModel = require('../models/customerModel');
+const DocumentModel = require('../models/documentModel');
+const ServiceModel = require('../models/serviceModel');
+const ConversationModel = require('../models/conversationModel');
+const AuthService = require('./authService');
+const AiSearchService = require('./aiSearchService');
+const WhatsAppService = require('./whatsappService');
+const NotificationService = require('./notificationService');
+
+function buildMainMenu(customerName = 'there') {
+  return [
+    `Hello ${customerName} 👋`,
+    'Welcome to ABC Consultants.',
+    'How can I help you today?',
+    '',
+    '1. GST Documents',
+    '2. Audit Documents',
+    '3. Income Tax',
+    '4. Company Documents',
+    '5. Compliance Documents',
+    '6. Talk to Executive'
+  ].join('\n');
+}
+
+function buildGstMenu() {
+  return [
+    'Which GST document do you need?',
+    '1. GST Certificate',
+    '2. GSTR-1',
+    '3. GSTR-3B',
+    '4. GSTR-9',
+    '5. All GST Documents'
+  ].join('\n');
+}
+
+function buildAuditMenu() {
+  return [
+    'Available Audit Documents:',
+    '1. Audit Report',
+    '2. Balance Sheet',
+    '3. Profit & Loss',
+    '4. Cash Flow',
+    '5. Financial Statements'
+  ].join('\n');
+}
+
+function formatServiceDetails(service) {
+  const faqText =
+    service.faqs && service.faqs.length
+      ? `\n\nFAQs:\n${service.faqs.map((f) => `• ${f.question}\n  ${f.answer}`).join('\n')}`
+      : '';
+  const docsText =
+    service.required_documents && service.required_documents.length
+      ? `\nRequired Documents: ${service.required_documents.join(', ')}`
+      : '';
+
+  return [
+    `*${service.service_name}*`,
+    service.description,
+    service.processing_time ? `Processing Time: ${service.processing_time}` : null,
+    service.charges ? `Charges: ${service.charges}` : null,
+    docsText,
+    faqText
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+const ChatbotService = {
+  async handleIncomingMessage(mobileNumber, messageText) {
+    const startTime = Date.now();
+    const trimmed = String(messageText || '').trim();
+    const lower = trimmed.toLowerCase();
+
+    const authCheck = await AuthService.verifyCustomerByMobile(mobileNumber);
+    const customer = authCheck.customer || null;
+    const conversation = await ConversationModel.findOrCreateByNumber(
+      mobileNumber,
+      customer ? customer.id : null
+    );
+
+    if (customer) {
+      await CustomerModel.touchLastChat(customer.id);
+    }
+
+    await ConversationModel.addMessage({
+      conversation_id: conversation.id,
+      sender: 'customer',
+      message_text: trimmed
+    });
+
+    // If customer is unregistered or inactive, block document access
+    if (!authCheck.authenticated) {
+      const reply = authCheck.message;
+      await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
+        intent: 'AUTH_BLOCKED',
+        startTime,
+        isFailed: true
+      });
+      return { conversation_id: conversation.id, reply, authenticated: false };
+    }
+
+    // Handle pending OTP verification if REQUIRE_OTP=true
+    if (env.auth.requireOtp && !conversation.is_authenticated) {
+      if (conversation.current_menu_state === 'AWAITING_OTP' && /^\d{6}$/.test(trimmed)) {
+        const valid = await AuthService.verifyOtp(mobileNumber, trimmed);
+        if (valid) {
+          await ConversationModel.updateState(conversation.id, {
+            is_authenticated: true,
+            current_menu_state: 'MAIN_MENU'
+          });
+          const reply = `OTP verified ✅\n\n${buildMainMenu(customer.name)}`;
+          await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
+            intent: 'OTP_VERIFIED',
+            startTime
+          });
+          return { conversation_id: conversation.id, reply, authenticated: true };
+        }
+        const reply = 'Invalid or expired OTP. Please reply with a valid 6-digit OTP or type "Hi" to request a new one.';
+        await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
+          intent: 'OTP_FAILED',
+          startTime,
+          isFailed: true
+        });
+        return { conversation_id: conversation.id, reply, authenticated: false };
+      }
+
+      const otp = await AuthService.generateAndStoreOtp(mobileNumber);
+      await ConversationModel.updateState(conversation.id, { current_menu_state: 'AWAITING_OTP' });
+      const reply = `Hello ${customer.name} 👋 Please verify your identity.\nYour demo OTP is: *${otp}*\nReply with the 6-digit OTP to continue.`;
+      await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
+        intent: 'OTP_CHALLENGE',
+        startTime
+      });
+      return { conversation_id: conversation.id, reply, otp_sent: true };
+    }
+
+    // Mark authenticated when OTP is not required
+    if (!conversation.is_authenticated) {
+      await ConversationModel.updateState(conversation.id, { is_authenticated: true });
+    }
+
+    // 1. Greeting / Reset to Main Menu
+    if (['hi', 'hello', 'hey', 'menu', 'start'].includes(lower)) {
+      await ConversationModel.updateState(conversation.id, { current_menu_state: 'MAIN_MENU' });
+      const reply = buildMainMenu(customer.name);
+      await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
+        intent: 'GREETING_MENU',
+        startTime
+      });
+      return { conversation_id: conversation.id, reply };
+    }
+
+    // 2. Talk to Executive (Option 6 or keyword)
+    if (
+      (conversation.current_menu_state === 'MAIN_MENU' && lower === '6') ||
+      lower.includes('talk to executive') ||
+      lower.includes('human') ||
+      lower.includes('support')
+    ) {
+      await ConversationModel.updateState(conversation.id, {
+        escalated_to_human: true,
+        current_menu_state: 'HUMAN_HANDOFF'
+      });
+      await NotificationService.notifyAdmin({
+        customerId: customer.id,
+        eventType: 'HUMAN_SUPPORT',
+        title: 'Human Support Requested',
+        message: `${customer.name} (${mobileNumber}) requested to talk to an executive.`
+      });
+      const reply = 'I have notified our executive team. Someone from ABC Consultants will reach out to you shortly!';
+      await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
+        intent: 'HUMAN_SUPPORT',
+        startTime
+      });
+      return { conversation_id: conversation.id, reply, escalated: true };
+    }
+
+    // 3. Submenu states: GST_MENU
+    if (conversation.current_menu_state === 'GST_MENU') {
+      const gstMap = {
+        '1': 'GST Certificate',
+        '2': 'GSTR-1',
+        '3': 'GSTR-3B',
+        '4': 'GSTR-9',
+        '5': 'ALL_GST'
+      };
+      const choice = gstMap[lower];
+      if (choice) {
+        await ConversationModel.updateState(conversation.id, { current_menu_state: 'MAIN_MENU' });
+        if (choice === 'ALL_GST') {
+          return this.sendCategoryDocuments(conversation, customer, 'Tax Documents', startTime);
+        }
+        return this.sendMatchingDocument(conversation, customer, {
+          category: 'Tax Documents',
+          query: choice,
+          label: choice,
+          startTime
+        });
+      }
+    }
+
+    // 4. Submenu states: AUDIT_MENU
+    if (conversation.current_menu_state === 'AUDIT_MENU') {
+      const auditMap = {
+        '1': 'Audit Report',
+        '2': 'Balance Sheet',
+        '3': 'Profit & Loss',
+        '4': 'Cash Flow',
+        '5': 'Audit'
+      };
+      const choice = auditMap[lower];
+      if (choice) {
+        await ConversationModel.updateState(conversation.id, { current_menu_state: 'MAIN_MENU' });
+        return this.sendMatchingDocument(conversation, customer, {
+          category: 'Audit Documents',
+          query: choice,
+          label: choice,
+          startTime
+        });
+      }
+    }
+
+    // 5. Main Menu numeric shortcuts
+    if (conversation.current_menu_state === 'MAIN_MENU') {
+      if (lower === '1' || lower === 'gst documents' || lower === 'gst') {
+        await ConversationModel.updateState(conversation.id, { current_menu_state: 'GST_MENU' });
+        const reply = buildGstMenu();
+        await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
+          intent: 'GST_MENU',
+          startTime
+        });
+        return { conversation_id: conversation.id, reply };
+      }
+
+      if (lower === '2' || lower === 'audit documents' || lower === 'audit') {
+        await ConversationModel.updateState(conversation.id, { current_menu_state: 'AUDIT_MENU' });
+        const reply = buildAuditMenu();
+        await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
+          intent: 'AUDIT_MENU',
+          startTime
+        });
+        return { conversation_id: conversation.id, reply };
+      }
+
+      if (lower === '3' || lower === 'income tax') {
+        return this.sendMatchingDocument(conversation, customer, {
+          category: 'Financial',
+          query: 'ITR',
+          label: 'Income Tax Return (ITR)',
+          startTime
+        });
+      }
+
+      if (lower === '4' || lower === 'company documents') {
+        return this.sendCategoryDocuments(conversation, customer, 'Others', startTime);
+      }
+
+      if (lower === '5' || lower === 'compliance documents') {
+        return this.sendCategoryDocuments(conversation, customer, 'Compliance', startTime);
+      }
+    }
+
+    // 6. Smart AI / Natural Language Search
+    const aiResult = await AiSearchService.analyzeQuery(trimmed, customer.id);
+
+    if (aiResult.intent === 'SERVICES_MENU') {
+      const services = await ServiceModel.findAll({ status: 'Active' });
+      const list = services.map((s) => `✔ ${s.service_name}`).join('\n');
+      const reply = `We provide:\n\n${list}\n\nReply with the service name to know more.`;
+      await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
+        intent: 'SERVICES_MENU',
+        confidence: aiResult.confidence,
+        startTime
+      });
+      return { conversation_id: conversation.id, reply };
+    }
+
+    if (aiResult.intent === 'SERVICE_INFO' && aiResult.service) {
+      const reply = formatServiceDetails(aiResult.service);
+      await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
+        intent: 'SERVICE_INFO',
+        confidence: aiResult.confidence,
+        startTime
+      });
+      return { conversation_id: conversation.id, reply };
+    }
+
+    if (aiResult.intent === 'DOCUMENT_REQUEST') {
+      return this.sendMatchingDocument(conversation, customer, {
+        category: aiResult.category,
+        query: aiResult.subType || trimmed,
+        label: aiResult.subType || 'requested document',
+        prematchedDoc: aiResult.matchedDocument,
+        confidence: aiResult.confidence,
+        startTime
+      });
+    }
+
+    // 7. Fallback: Low AI Confidence
+    await NotificationService.notifyAdmin({
+      customerId: customer.id,
+      eventType: 'LOW_AI_CONFIDENCE',
+      title: 'Low AI Confidence Query',
+      message: `${customer.name} sent "${trimmed}" and the bot could not match it confidently.`
+    });
+
+    const fallbackReply =
+      'Sorry, I could not understand that request clearly. Reply "Hi" to see the main menu or "6" to talk to an executive.';
+    await this.recordAndSendReply(conversation.id, mobileNumber, fallbackReply, {
+      intent: 'UNKNOWN',
+      confidence: aiResult.confidence,
+      startTime,
+      isFailed: true
+    });
+
+    return { conversation_id: conversation.id, reply: fallbackReply };
+  },
+
+  async sendMatchingDocument(
+    conversation,
+    customer,
+    { category, query, label, prematchedDoc = null, confidence = 0.95, startTime }
+  ) {
+    let doc = prematchedDoc;
+    if (!doc) {
+      const docs = await DocumentModel.findForCustomerSearch(customer.id, { category, query });
+      doc = docs[0] || null;
+    }
+
+    if (!doc) {
+      await NotificationService.notifyAdmin({
+        customerId: customer.id,
+        eventType: 'UNAVAILABLE_DOCUMENT',
+        title: 'Requested Document Unavailable',
+        message: `${customer.name} (${customer.mobile_number}) requested "${label}" which is not uploaded.`
+      });
+
+      const reply = `Sorry, your ${label} is not available yet. Our team has been notified and will upload it shortly.`;
+      await this.recordAndSendReply(conversation.id, customer.mobile_number, reply, {
+        intent: 'DOCUMENT_NOT_FOUND',
+        confidence,
+        startTime,
+        isFailed: true
+      });
+      return { conversation_id: conversation.id, reply, document_found: false };
+    }
+
+    const downloadUrl = `${env.baseUrl}/api/documents/${doc.id}/download`;
+    await CustomerModel.touchLastDownload(customer.id);
+
+    const delivery = await WhatsAppService.sendDocument(customer.mobile_number, {
+      documentUrl: downloadUrl,
+      filename: doc.file_name,
+      caption: `Here is your ${doc.document_name} (v${doc.version}).`
+    });
+
+    const reply = `Here is your ${doc.document_name}.\n📄 ${doc.file_name}\nDownload: ${downloadUrl}`;
+    await ConversationModel.addMessage({
+      conversation_id: conversation.id,
+      sender: 'bot',
+      message_text: reply,
+      intent: 'DOCUMENT_SENT',
+      document_id: doc.id,
+      ai_confidence: confidence,
+      response_time_ms: Date.now() - startTime
+    });
+
+    return {
+      conversation_id: conversation.id,
+      reply,
+      document_found: true,
+      document: {
+        id: doc.id,
+        document_name: doc.document_name,
+        file_name: doc.file_name,
+        version: doc.version,
+        download_url: downloadUrl
+      },
+      whatsapp_payload: delivery
+    };
+  },
+
+  async sendCategoryDocuments(conversation, customer, category, startTime) {
+    const docs = await DocumentModel.findForCustomerSearch(customer.id, { category });
+    if (!docs.length) {
+      await NotificationService.notifyAdmin({
+        customerId: customer.id,
+        eventType: 'UNAVAILABLE_DOCUMENT',
+        title: 'Category Documents Unavailable',
+        message: `${customer.name} requested ${category}, but no documents were found.`
+      });
+      const reply = `No documents found under ${category} yet. Our team has been notified.`;
+      await this.recordAndSendReply(conversation.id, customer.mobile_number, reply, {
+        intent: 'DOCUMENT_NOT_FOUND',
+        startTime,
+        isFailed: true
+      });
+      return { conversation_id: conversation.id, reply, documents: [] };
+    }
+
+    const lines = docs.map(
+      (d, idx) => `${idx + 1}. ${d.document_name} (v${d.version}) — ${env.baseUrl}/api/documents/${d.id}/download`
+    );
+    const reply = `Here are your ${category}:\n\n${lines.join('\n')}`;
+    await CustomerModel.touchLastDownload(customer.id);
+    await this.recordAndSendReply(conversation.id, customer.mobile_number, reply, {
+      intent: 'CATEGORY_DOCUMENTS_SENT',
+      documentId: docs[0].id,
+      startTime
+    });
+
+    return {
+      conversation_id: conversation.id,
+      reply,
+      documents: docs.map((d) => ({
+        id: d.id,
+        document_name: d.document_name,
+        download_url: `${env.baseUrl}/api/documents/${d.id}/download`
+      }))
+    };
+  },
+
+  async recordAndSendReply(
+    conversationId,
+    mobileNumber,
+    replyText,
+    { intent, confidence = null, documentId = null, startTime, isFailed = false }
+  ) {
+    await WhatsAppService.sendText(mobileNumber, replyText);
+    await ConversationModel.addMessage({
+      conversation_id: conversationId,
+      sender: 'bot',
+      message_text: replyText,
+      intent,
+      document_id: documentId,
+      ai_confidence: confidence,
+      response_time_ms: Date.now() - startTime,
+      is_failed_request: isFailed
+    });
+  }
+};
+
+module.exports = ChatbotService;
