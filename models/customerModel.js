@@ -38,7 +38,7 @@ const CustomerModel = {
   async findByMobile(mobileNumber) {
     const normalized = String(mobileNumber).replace(/[^0-9]/g, '');
     const [rows] = await db.query(
-      'SELECT * FROM customers WHERE REPLACE(mobile_number, "+", "") = ? OR mobile_number = ? LIMIT 1',
+      'SELECT * FROM customers WHERE REPLACE(REPLACE(REPLACE(mobile_number, "+", ""), " ", ""), "-", "") = ? OR mobile_number = ? LIMIT 1',
       [normalized, mobileNumber]
     );
     return rows[0] || null;
