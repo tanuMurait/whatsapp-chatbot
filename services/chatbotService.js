@@ -224,7 +224,7 @@ const ChatbotService = {
 
     // 5. Main Menu numeric shortcuts
     if (conversation.current_menu_state === 'MAIN_MENU') {
-      if (lower === '1' || lower === 'gst documents' || lower === 'gst') {
+      if (lower === '1' || lower === '1. gst documents' || lower === 'gst documents' || lower === 'gst') {
         await ConversationModel.updateState(conversation.id, { current_menu_state: 'GST_MENU' });
         const reply = buildGstMenu();
         await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
@@ -234,7 +234,7 @@ const ChatbotService = {
         return { conversation_id: conversation.id, reply };
       }
 
-      if (lower === '2' || lower === 'audit documents' || lower === 'audit') {
+      if (lower === '2' || lower === '2. audit documents' || lower === 'audit documents' || lower === 'audit') {
         await ConversationModel.updateState(conversation.id, { current_menu_state: 'AUDIT_MENU' });
         const reply = buildAuditMenu();
         await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
