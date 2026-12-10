@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const env = require('../config/env');
 
 const WhatsAppService = {
@@ -5,6 +6,8 @@ const WhatsAppService = {
     if (env.whatsapp.mode !== 'live' || !env.whatsapp.accessToken || !env.whatsapp.phoneNumberId) {
       return {
         mode: 'demo',
+        messageId: `sim_${crypto.randomUUID()}`,
+        deliveryStatus: 'delivered',
         to,
         type: 'text',
         body: text
@@ -31,13 +34,21 @@ const WhatsAppService = {
       throw new Error(`WhatsApp API error: ${errText}`);
     }
 
-    return response.json();
+    const data = await response.json();
+    return {
+      ...data,
+      mode: 'live',
+      messageId: data.messages?.[0]?.id || null,
+      deliveryStatus: 'sent'
+    };
   },
 
   async sendDocument(to, { documentUrl, filename, caption }) {
     if (env.whatsapp.mode !== 'live' || !env.whatsapp.accessToken || !env.whatsapp.phoneNumberId) {
       return {
         mode: 'demo',
+        messageId: `sim_${crypto.randomUUID()}`,
+        deliveryStatus: 'delivered',
         to,
         type: 'document',
         document: {
@@ -72,7 +83,13 @@ const WhatsAppService = {
       throw new Error(`WhatsApp API document error: ${errText}`);
     }
 
-    return response.json();
+    const data = await response.json();
+    return {
+      ...data,
+      mode: 'live',
+      messageId: data.messages?.[0]?.id || null,
+      deliveryStatus: 'sent'
+    };
   }
 };
 

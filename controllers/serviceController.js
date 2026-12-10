@@ -1,4 +1,5 @@
 const ServiceModel = require('../models/serviceModel');
+const NotificationService = require('../services/notificationService');
 
 const ServiceController = {
   async list(req, res, next) {
@@ -37,10 +38,16 @@ const ServiceController = {
 
   async update(req, res, next) {
     try {
-      const updated = await ServiceModel.update(req.params.id, req.body);
-      if (!updated) {
+      const existing = await ServiceModel.findById(req.params.id);
+      if (!existing) {
         return res.status(404).json({ success: false, message: 'Service not found' });
       }
+
+      const updated = await ServiceModel.update(req.params.id, req.body);
+      if (updated && req.body.status && existing.status !== updated.status) {
+        NotificationService.notifyServiceStatusChange(updated, existing.status).catch(() => {});
+      }
+
       return res.json({ success: true, data: updated });
     } catch (err) {
       return next(err);

@@ -1,6 +1,46 @@
 const crypto = require('crypto');
 const env = require('../config/env');
 
+const ROLE_PERMISSIONS = {
+  Admin: [
+    'customers:read',
+    'customers:write',
+    'customers:delete',
+    'documents:read',
+    'documents:write',
+    'documents:delete',
+    'services:read',
+    'services:write',
+    'services:delete',
+    'conversations:read',
+    'conversations:write',
+    'templates:read',
+    'templates:write',
+    'templates:delete',
+    'notifications:read',
+    'notifications:write',
+    'users:manage',
+    'auth_logs:read'
+  ],
+  Executive: [
+    'customers:read',
+    'customers:write',
+    'documents:read',
+    'documents:write',
+    'services:read',
+    'conversations:read',
+    'conversations:write',
+    'templates:read',
+    'notifications:read',
+    'notifications:write',
+    'auth_logs:read'
+  ]
+};
+
+function getPermissionsForRole(role) {
+  return ROLE_PERMISSIONS[role] || ROLE_PERMISSIONS.Executive;
+}
+
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -30,9 +70,9 @@ function base64UrlDecode(str) {
   return Buffer.from(normalized, 'base64').toString('utf8');
 }
 
-function signToken(payload) {
+function signToken(payload, expiresInSeconds = env.auth.tokenExpiryHours * 3600) {
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
-  const exp = Math.floor(Date.now() / 1000) + env.auth.tokenExpiryHours * 3600;
+  const exp = Math.floor(Date.now() / 1000) + expiresInSeconds;
   const body = base64UrlEncode(JSON.stringify({ ...payload, exp }));
   const signature = crypto
     .createHmac('sha256', env.auth.jwtSecret)
@@ -74,9 +114,36 @@ function verifyToken(token) {
   }
 }
 
+function signDownloadToken(documentId, customerId = null, ttlSeconds = 3600) {
+  return signToken(
+    {
+      purpose: 'document_download',
+      docId: Number(documentId),
+      customerId: customerId ? Number(customerId) : null
+    },
+    ttlSeconds
+  );
+}
+
+function verifyDownloadToken(token, documentId) {
+  const decoded = verifyToken(token);
+  if (!decoded || decoded.purpose !== 'document_download') return null;
+  if (Number(decoded.docId) !== Number(documentId)) return null;
+  return decoded;
+}
+
+function generateResetCode() {
+  return String(crypto.randomInt(100000, 999999));
+}
+
 module.exports = {
+  ROLE_PERMISSIONS,
+  getPermissionsForRole,
   hashPassword,
   verifyPassword,
   signToken,
-  verifyToken
+  verifyToken,
+  signDownloadToken,
+  verifyDownloadToken,
+  generateResetCode
 };

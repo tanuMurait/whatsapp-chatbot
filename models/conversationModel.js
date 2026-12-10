@@ -47,8 +47,8 @@ const ConversationModel = {
   async addMessage(data) {
     const [result] = await db.query(
       `INSERT INTO messages
-        (conversation_id, sender, message_text, intent, document_id, ai_confidence, response_time_ms, is_failed_request)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        (conversation_id, sender, message_text, intent, document_id, ai_confidence, response_time_ms, is_failed_request, whatsapp_message_id, delivery_status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         data.conversation_id,
         data.sender,
@@ -57,13 +57,26 @@ const ConversationModel = {
         data.document_id || null,
         data.ai_confidence ?? null,
         data.response_time_ms ?? null,
-        data.is_failed_request ? 1 : 0
+        data.is_failed_request ? 1 : 0,
+        data.whatsapp_message_id || null,
+        data.delivery_status || 'sent'
       ]
     );
     await db.query('UPDATE conversations SET last_message_at = NOW() WHERE id = ?', [
       data.conversation_id
     ]);
     return result.insertId;
+  },
+
+  async updateDeliveryStatus(whatsappMessageId, status) {
+    if (!whatsappMessageId) return false;
+    const allowed = ['queued', 'sent', 'delivered', 'read', 'failed'];
+    if (!allowed.includes(status)) return false;
+    const [result] = await db.query(
+      'UPDATE messages SET delivery_status = ? WHERE whatsapp_message_id = ?',
+      [status, whatsappMessageId]
+    );
+    return result.affectedRows > 0;
   },
 
   async findAll() {
@@ -97,7 +110,7 @@ const ConversationModel = {
 
   async findWithMessages(id) {
     const [convs] = await db.query(
-      `SELECT conv.*, c.name AS customer_name, c.customer_code
+      `SELECT conv.*, c.name AS customer_name, c.company_name, c.customer_code
        FROM conversations conv
        LEFT JOIN customers c ON conv.customer_id = c.id
        WHERE conv.id = ?`,

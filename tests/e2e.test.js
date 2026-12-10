@@ -1,0 +1,424 @@
+const { after, before, describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const db = require('../config/db');
+const app = require('../server');
+
+let server;
+let baseUrl;
+let adminToken;
+let execToken;
+let adminUserId;
+let execUserId;
+let customerId;
+let inactiveCustomerId;
+let docV1Id;
+let docV2Id;
+let serviceId;
+let templateId;
+let signedDownloadUrl;
+
+function createMinimalPdfBuffer(textContent) {
+  const escaped = String(textContent).replace(/[()\\]/g, '\\$&');
+  const stream = `BT /F1 12 Tf 72 720 Td (${escaped}) Tj ET`;
+  const objs = [
+    '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+    '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+    '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj',
+    `4 0 obj << /Length ${Buffer.byteLength(stream, 'utf8')} >> stream\n${stream}\nendstream endobj`,
+    '5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj'
+  ];
+
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  for (const obj of objs) {
+    offsets.push(Buffer.byteLength(pdf, 'utf8'));
+    pdf += `${obj}\n`;
+  }
+  const xrefPos = Buffer.byteLength(pdf, 'utf8');
+  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objs.length; i += 1) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer << /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF`;
+  return Buffer.from(pdf, 'utf8');
+}
+
+async function apiFetch(path, { method = 'GET', token, body, isFormData = false } = {}) {
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body !== undefined && !isFormData) headers['Content-Type'] = 'application/json';
+
+  const res = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : isFormData ? body : JSON.stringify(body)
+  });
+
+  const ct = res.headers.get('content-type') || '';
+  const data = ct.includes('application/json') ? await res.json() : await res.arrayBuffer();
+  return { status: res.status, headers: res.headers, data };
+}
+
+before(async () => {
+  await new Promise((resolve) => {
+    server = http.createServer(app);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      baseUrl = `http://127.0.0.1:${addr.port}`;
+      resolve();
+    });
+  });
+});
+
+after(async () => {
+  // Delete uploaded E2E test PDFs via API so disk files in uploads/ are also unlinked
+  for (const docId of [docV2Id, docV1Id]) {
+    if (docId && adminToken) {
+      await apiFetch(`/api/documents/${docId}`, {
+        method: 'DELETE',
+        token: adminToken
+      }).catch(() => {});
+    }
+  }
+  // Clean up only the test records created during this E2E run
+  if (customerId) {
+    await db.query('DELETE FROM customers WHERE id = ?', [customerId]).catch(() => {});
+  }
+  if (inactiveCustomerId) {
+    await db.query('DELETE FROM customers WHERE id = ?', [inactiveCustomerId]).catch(() => {});
+  }
+  if (serviceId) {
+    await db.query('DELETE FROM services WHERE id = ?', [serviceId]).catch(() => {});
+  }
+  if (templateId) {
+    await db.query('DELETE FROM whatsapp_templates WHERE id = ?', [templateId]).catch(() => {});
+  }
+  if (adminUserId) {
+    await db.query('DELETE FROM users WHERE id = ?', [adminUserId]).catch(() => {});
+  }
+  if (execUserId) {
+    await db.query('DELETE FROM users WHERE id = ?', [execUserId]).catch(() => {});
+  }
+  await db
+    .query("DELETE FROM auth_logs WHERE actor_identifier LIKE '%e2etest%' OR actor_identifier LIKE '91999000%'")
+    .catch(() => {});
+  await db
+    .query("DELETE FROM notifications WHERE message LIKE '%91999000%' OR title LIKE '%E2E%'")
+    .catch(() => {});
+
+  if (server) {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  await db.end();
+});
+
+describe('End-to-End Backend & Checklist Verification', () => {
+  it('13.1 & 2.x: Auth Register, Login, Forgot/Reset Password, Profile, RBAC & 401 Protection', async () => {
+    // Unauthenticated access to admin route must return 401
+    const unauth = await apiFetch('/api/customers');
+    assert.equal(unauth.status, 401);
+
+    const adminEmail = `admin_e2etest_${Date.now()}@abcconsultants.in`;
+    const regAdmin = await apiFetch('/api/auth/register', {
+      method: 'POST',
+      body: {
+        full_name: 'E2E Admin',
+        firm_name: 'ABC Consultants',
+        email: adminEmail,
+        password: 'Password123',
+        role: 'Admin'
+      }
+    });
+    assert.equal(regAdmin.status, 201);
+    adminToken = regAdmin.data.data.token;
+    adminUserId = regAdmin.data.data.user.id;
+    assert.equal(regAdmin.data.data.user.role, 'Admin');
+
+    // Register Executive user to verify RBAC
+    const execEmail = `exec_e2etest_${Date.now()}@abcconsultants.in`;
+    const regExec = await apiFetch('/api/auth/register', {
+      method: 'POST',
+      body: {
+        full_name: 'E2E Executive',
+        firm_name: 'ABC Consultants',
+        email: execEmail,
+        password: 'Password123',
+        role: 'Executive'
+      }
+    });
+    assert.equal(regExec.status, 201);
+    execToken = regExec.data.data.token;
+    execUserId = regExec.data.data.user.id;
+    assert.equal(regExec.data.data.user.role, 'Executive');
+
+    // Executive cannot list users (403 RBAC)
+    const execListUsers = await apiFetch('/api/auth/users', { token: execToken });
+    assert.equal(execListUsers.status, 403);
+
+    // Forgot & Reset Password flow
+    const forgot = await apiFetch('/api/auth/forgot-password', {
+      method: 'POST',
+      body: { email: adminEmail }
+    });
+    assert.equal(forgot.status, 200);
+    const resetCode = forgot.data.data.resetCode;
+    assert.ok(resetCode);
+
+    const reset = await apiFetch('/api/auth/reset-password', {
+      method: 'POST',
+      body: { email: adminEmail, reset_code: resetCode, new_password: 'NewPassword123' }
+    });
+    assert.equal(reset.status, 200);
+
+    const loginNew = await apiFetch('/api/auth/login', {
+      method: 'POST',
+      body: { email: adminEmail, password: 'NewPassword123' }
+    });
+    assert.equal(loginNew.status, 200);
+    adminToken = loginNew.data.data.token;
+
+    // Update Admin profile
+    const updProfile = await apiFetch('/api/auth/profile', {
+      method: 'PUT',
+      token: adminToken,
+      body: { full_name: 'E2E Admin Updated', firm_name: 'ABC Tax Desk' }
+    });
+    assert.equal(updProfile.status, 200);
+    assert.equal(updProfile.data.data.user.fullName, 'E2E Admin Updated');
+  });
+
+  it('13.2 & 13.6: Customer CRUD, Dashboard & Activity History', async () => {
+    const mobile = `91999000${String(Date.now()).slice(-4)}`;
+    const created = await apiFetch('/api/customers', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        name: 'Karan Malhotra',
+        company_name: 'Malhotra Steels Pvt Ltd',
+        mobile_number: mobile,
+        email: 'karan@malhotrasteels.in',
+        gst_number: '27AABCM1234F1Z5',
+        pan_number: 'AABCM1234F',
+        status: 'Active'
+      }
+    });
+    assert.equal(created.status, 201);
+    customerId = created.data.data.id;
+
+    // Inactive customer for unauthorized access test
+    const inactiveMobile = `91999000${String(Date.now() + 1).slice(-4)}`;
+    const createdInactive = await apiFetch('/api/customers', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        name: 'Inactive Client',
+        company_name: 'Dormant Co',
+        mobile_number: inactiveMobile,
+        status: 'Inactive'
+      }
+    });
+    assert.equal(createdInactive.status, 201);
+    inactiveCustomerId = createdInactive.data.data.id;
+
+    const dash = await apiFetch(`/api/customers/${customerId}/dashboard`, { token: adminToken });
+    assert.equal(dash.status, 200);
+    assert.equal(dash.data.data.total_documents, 0);
+
+    // Executive cannot delete customer (403)
+    const execDel = await apiFetch(`/api/customers/${customerId}`, {
+      method: 'DELETE',
+      token: execToken
+    });
+    assert.equal(execDel.status, 403);
+  });
+
+  it('13.3-13.5 & 7.x & 8.9: PDF Upload, Text Extraction, Versioning, Re-index & Signed Download', async () => {
+    const pdf1 = createMinimalPdfBuffer('GST Certificate Registration 27AABCM1234F1Z5 v1');
+    const fd1 = new FormData();
+    fd1.append('file', new Blob([pdf1], { type: 'application/pdf' }), 'gst_cert_v1.pdf');
+    fd1.append('customer_id', String(customerId));
+    fd1.append('document_name', 'GST Certificate');
+    fd1.append('category', 'Tax Documents');
+    fd1.append('sub_type', 'GST Certificate');
+    fd1.append('version', '1.0');
+    fd1.append('expiry_date', new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10));
+
+    const up1 = await apiFetch('/api/documents', {
+      method: 'POST',
+      token: adminToken,
+      body: fd1,
+      isFormData: true
+    });
+    assert.equal(up1.status, 201);
+    docV1Id = up1.data.data.id;
+    assert.equal(up1.data.data.ai_index_status, 'Indexed');
+    assert.ok(up1.data.data.extracted_text.includes('27AABCM1234F1Z5'));
+
+    // Upload v2.0 so latest version test verifies v2.0 selection
+    const pdf2 = createMinimalPdfBuffer('GST Certificate Latest Version 2.0 Verified');
+    const fd2 = new FormData();
+    fd2.append('file', new Blob([pdf2], { type: 'application/pdf' }), 'gst_cert_v2.pdf');
+    fd2.append('customer_id', String(customerId));
+    fd2.append('document_name', 'GST Certificate');
+    fd2.append('category', 'Tax Documents');
+    fd2.append('sub_type', 'GST Certificate');
+    fd2.append('version', '2.0');
+
+    const up2 = await apiFetch('/api/documents', {
+      method: 'POST',
+      token: adminToken,
+      body: fd2,
+      isFormData: true
+    });
+    assert.equal(up2.status, 201);
+    docV2Id = up2.data.data.id;
+
+    // Re-index endpoint
+    const reindex = await apiFetch(`/api/documents/${docV2Id}/reindex`, {
+      method: 'POST',
+      token: adminToken
+    });
+    assert.equal(reindex.status, 200);
+    assert.equal(reindex.data.data.ai_index_status, 'Indexed');
+
+    // Public download without token or JWT must return 401
+    const unauthDl = await apiFetch(`/api/documents/${docV2Id}/download`);
+    assert.equal(unauthDl.status, 401);
+
+    // Authenticated download succeeds
+    const authDl = await apiFetch(`/api/documents/${docV2Id}/download`, { token: adminToken });
+    assert.equal(authDl.status, 200);
+  });
+
+  it('13.7-13.15: WhatsApp Chatbot Menu, AI Search, Latest Version, Auth Block, Services & Handover', async () => {
+    const custRes = await apiFetch(`/api/customers/${customerId}`, { token: adminToken });
+    const mobile = custRes.data.data.mobile_number;
+
+    const inactiveRes = await apiFetch(`/api/customers/${inactiveCustomerId}`, { token: adminToken });
+    const inactiveMobile = inactiveRes.data.data.mobile_number;
+
+    // Create an active service for FAQ query
+    const srv = await apiFetch('/api/services', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        service_name: 'E2E GST Filing',
+        description: 'Monthly GSTR-3B filing service',
+        charges: 'INR 1,500',
+        processing_time: '2 days',
+        status: 'Active'
+      }
+    });
+    assert.equal(srv.status, 201);
+    serviceId = srv.data.data.id;
+
+    // Create template
+    const tpl = await apiFetch('/api/templates', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        template_name: `e2e_tpl_${Date.now()}`,
+        category: 'UTILITY',
+        language: 'en_US',
+        body: 'Hello {{1}}'
+      }
+    });
+    assert.equal(tpl.status, 201);
+    templateId = tpl.data.data.id;
+
+    // 1. Greeting menu
+    const hi = await apiFetch('/api/chatbot/simulate', {
+      method: 'POST',
+      token: adminToken,
+      body: { mobile_number: mobile, message: 'Hi' }
+    });
+    assert.equal(hi.status, 200);
+    assert.ok(hi.data.data.reply.includes('1. GST Documents'));
+
+    // 2. GST submenu shortcut
+    const gstMenu = await apiFetch('/api/chatbot/simulate', {
+      method: 'POST',
+      token: adminToken,
+      body: { mobile_number: mobile, message: '1. GST Documents' }
+    });
+    assert.equal(gstMenu.status, 200);
+    assert.ok(gstMenu.data.data.reply.includes('Which GST document'));
+
+    // 3. Select option 1 -> latest version (v2.0) with signed URL
+    const gstDoc = await apiFetch('/api/chatbot/simulate', {
+      method: 'POST',
+      token: adminToken,
+      body: { mobile_number: mobile, message: '1' }
+    });
+    assert.equal(gstDoc.status, 200);
+    assert.equal(gstDoc.data.data.document_found, true);
+    assert.equal(gstDoc.data.data.document.version, '2.0');
+    signedDownloadUrl = gstDoc.data.data.document.download_url;
+    assert.ok(signedDownloadUrl.includes('?token='));
+
+    // Verify signed URL works without Bearer header
+    const signedUrlPath = new URL(signedDownloadUrl).pathname + new URL(signedDownloadUrl).search;
+    const signedDl = await apiFetch(signedUrlPath);
+    assert.equal(signedDl.status, 200);
+
+    // 4. Service FAQ response
+    const srvAsk = await apiFetch('/api/chatbot/simulate', {
+      method: 'POST',
+      token: adminToken,
+      body: { mobile_number: mobile, message: 'Tell me about E2E GST Filing' }
+    });
+    assert.equal(srvAsk.status, 200);
+    assert.ok(srvAsk.data.data.reply.includes('Monthly GSTR-3B filing service'));
+
+    // 5. Human handover
+    const handover = await apiFetch('/api/chatbot/simulate', {
+      method: 'POST',
+      token: adminToken,
+      body: { mobile_number: mobile, message: '6' }
+    });
+    assert.equal(handover.status, 200);
+    assert.equal(handover.data.data.escalated, true);
+
+    // 6. Unauthorized / Inactive customer blocked
+    const blocked = await apiFetch('/api/chatbot/simulate', {
+      method: 'POST',
+      token: adminToken,
+      body: { mobile_number: inactiveMobile, message: 'Hi' }
+    });
+    assert.equal(blocked.status, 200);
+    assert.equal(blocked.data.data.authenticated, false);
+  });
+
+  it('13.16 & 4.8 & 8.10 & 11.x: Expiry Check, Filing Completed, Service Status Change, Activity & Auth Logs', async () => {
+    const expCheck = await apiFetch('/api/notifications/expiry-check', {
+      method: 'POST',
+      token: adminToken,
+      body: { days_ahead: 7 }
+    });
+    assert.equal(expCheck.status, 200);
+    assert.ok(expCheck.data.data.scannedCount >= 1);
+
+    const filing = await apiFetch('/api/notifications/filing-completed', {
+      method: 'POST',
+      token: adminToken,
+      body: { customer_id: customerId, filing_name: 'E2E GSTR-3B' }
+    });
+    assert.equal(filing.status, 201);
+
+    const srvChange = await apiFetch(`/api/services/${serviceId}`, {
+      method: 'PUT',
+      token: adminToken,
+      body: { status: 'Inactive' }
+    });
+    assert.equal(srvChange.status, 200);
+
+    const activity = await apiFetch(`/api/customers/${customerId}/activity`, { token: adminToken });
+    assert.equal(activity.status, 200);
+    assert.ok(activity.data.data.length >= 3);
+
+    const logs = await apiFetch('/api/auth/logs', { token: adminToken });
+    assert.equal(logs.status, 200);
+    assert.ok(logs.data.data.length >= 1);
+  });
+});

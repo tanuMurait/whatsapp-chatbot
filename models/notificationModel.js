@@ -3,18 +3,32 @@ const db = require('../config/db');
 const NotificationModel = {
   async create(data) {
     const [result] = await db.query(
-      `INSERT INTO notifications (recipient_type, customer_id, event_type, title, message)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO notifications (recipient_type, customer_id, event_type, title, message, delivery_status)
+       VALUES (?, ?, ?, ?, ?, ?)`,
       [
         data.recipient_type,
         data.customer_id || null,
         data.event_type,
         data.title,
-        data.message
+        data.message,
+        data.delivery_status || 'sent'
       ]
     );
     const [rows] = await db.query('SELECT * FROM notifications WHERE id = ?', [result.insertId]);
     return rows[0];
+  },
+
+  async existsRecent({ customer_id, event_type, title, hours = 24 }) {
+    const [rows] = await db.query(
+      `SELECT id FROM notifications
+       WHERE customer_id = ?
+         AND event_type = ?
+         AND title = ?
+         AND created_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
+       LIMIT 1`,
+      [customer_id, event_type, title, Number(hours)]
+    );
+    return rows.length > 0;
   },
 
   async findAll({ recipient_type, is_read } = {}) {
@@ -36,7 +50,7 @@ const NotificationModel = {
        FROM notifications n
        LEFT JOIN customers c ON n.customer_id = c.id
        ${whereClause}
-       ORDER BY n.created_at DESC`,
+       ORDER BY n.created_at DESC, n.id DESC`,
       params
     );
     return rows;

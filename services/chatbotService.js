@@ -3,6 +3,7 @@ const CustomerModel = require('../models/customerModel');
 const DocumentModel = require('../models/documentModel');
 const ServiceModel = require('../models/serviceModel');
 const ConversationModel = require('../models/conversationModel');
+const { signDownloadToken } = require('./adminAuthService');
 const AuthService = require('./authService');
 const AiSearchService = require('./aiSearchService');
 const WhatsAppService = require('./whatsappService');
@@ -67,6 +68,11 @@ function formatServiceDetails(service) {
     .join('\n');
 }
 
+function buildSignedDownloadUrl(docId, customerId) {
+  const token = signDownloadToken(docId, customerId, 3600);
+  return `${env.baseUrl}/api/documents/${docId}/download?token=${encodeURIComponent(token)}`;
+}
+
 const ChatbotService = {
   async handleIncomingMessage(mobileNumber, messageText) {
     const startTime = Date.now();
@@ -87,10 +93,10 @@ const ChatbotService = {
     await ConversationModel.addMessage({
       conversation_id: conversation.id,
       sender: 'customer',
-      message_text: trimmed
+      message_text: trimmed,
+      delivery_status: 'read'
     });
 
-    // If customer is unregistered or inactive, block document access
     if (!authCheck.authenticated) {
       const reply = authCheck.message;
       await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
@@ -101,10 +107,9 @@ const ChatbotService = {
       return { conversation_id: conversation.id, reply, authenticated: false };
     }
 
-    // Handle pending OTP verification if REQUIRE_OTP=true
     if (env.auth.requireOtp && !conversation.is_authenticated) {
       if (conversation.current_menu_state === 'AWAITING_OTP' && /^\d{6}$/.test(trimmed)) {
-        const valid = await AuthService.verifyOtp(mobileNumber, trimmed);
+        const valid = await AuthService.verifyOtp(mobileNumber, trimmed, customer.id);
         if (valid) {
           await ConversationModel.updateState(conversation.id, {
             is_authenticated: true,
@@ -128,7 +133,7 @@ const ChatbotService = {
 
       const otp = await AuthService.generateAndStoreOtp(mobileNumber);
       await ConversationModel.updateState(conversation.id, { current_menu_state: 'AWAITING_OTP' });
-      const reply = `Hello ${customer.name} 👋 Please verify your identity.\nYour demo OTP is: *${otp}*\nReply with the 6-digit OTP to continue.`;
+      const reply = `Hello ${customer.name} 👋 Please verify your identity.\nYour verification OTP is: *${otp}*\nReply with the 6-digit OTP to continue.`;
       await this.recordAndSendReply(conversation.id, mobileNumber, reply, {
         intent: 'OTP_CHALLENGE',
         startTime
@@ -136,12 +141,10 @@ const ChatbotService = {
       return { conversation_id: conversation.id, reply, otp_sent: true };
     }
 
-    // Mark authenticated when OTP is not required
     if (!conversation.is_authenticated) {
       await ConversationModel.updateState(conversation.id, { is_authenticated: true });
     }
 
-    // 1. Greeting / Reset to Main Menu
     if (['hi', 'hello', 'hey', 'menu', 'start'].includes(lower)) {
       await ConversationModel.updateState(conversation.id, { current_menu_state: 'MAIN_MENU' });
       const reply = buildMainMenu(customer.name);
@@ -152,7 +155,6 @@ const ChatbotService = {
       return { conversation_id: conversation.id, reply };
     }
 
-    // 2. Talk to Executive (Option 6 or keyword)
     if (
       (conversation.current_menu_state === 'MAIN_MENU' && lower === '6') ||
       lower.includes('talk to executive') ||
@@ -177,7 +179,6 @@ const ChatbotService = {
       return { conversation_id: conversation.id, reply, escalated: true };
     }
 
-    // 3. Submenu states: GST_MENU
     if (conversation.current_menu_state === 'GST_MENU') {
       const gstMap = {
         '1': 'GST Certificate',
@@ -201,7 +202,6 @@ const ChatbotService = {
       }
     }
 
-    // 4. Submenu states: AUDIT_MENU
     if (conversation.current_menu_state === 'AUDIT_MENU') {
       const auditMap = {
         '1': 'Audit Report',
@@ -222,7 +222,6 @@ const ChatbotService = {
       }
     }
 
-    // 5. Main Menu numeric shortcuts
     if (conversation.current_menu_state === 'MAIN_MENU') {
       if (lower === '1' || lower === '1. gst documents' || lower === 'gst documents' || lower === 'gst') {
         await ConversationModel.updateState(conversation.id, { current_menu_state: 'GST_MENU' });
@@ -262,7 +261,6 @@ const ChatbotService = {
       }
     }
 
-    // 6. Smart AI / Natural Language Search
     const aiResult = await AiSearchService.analyzeQuery(trimmed, customer.id);
 
     if (aiResult.intent === 'SERVICES_MENU') {
@@ -298,7 +296,6 @@ const ChatbotService = {
       });
     }
 
-    // 7. Fallback: Low AI Confidence
     await NotificationService.notifyAdmin({
       customerId: customer.id,
       eventType: 'LOW_AI_CONFIDENCE',
@@ -347,7 +344,7 @@ const ChatbotService = {
       return { conversation_id: conversation.id, reply, document_found: false };
     }
 
-    const downloadUrl = `${env.baseUrl}/api/documents/${doc.id}/download`;
+    const downloadUrl = buildSignedDownloadUrl(doc.id, customer.id);
     await CustomerModel.touchLastDownload(customer.id);
 
     const delivery = await WhatsAppService.sendDocument(customer.mobile_number, {
@@ -364,7 +361,9 @@ const ChatbotService = {
       intent: 'DOCUMENT_SENT',
       document_id: doc.id,
       ai_confidence: confidence,
-      response_time_ms: Date.now() - startTime
+      response_time_ms: Date.now() - startTime,
+      whatsapp_message_id: delivery?.messageId || null,
+      delivery_status: delivery?.deliveryStatus || 'sent'
     });
 
     return {
@@ -401,7 +400,8 @@ const ChatbotService = {
     }
 
     const lines = docs.map(
-      (d, idx) => `${idx + 1}. ${d.document_name} (v${d.version}) — ${env.baseUrl}/api/documents/${d.id}/download`
+      (d, idx) =>
+        `${idx + 1}. ${d.document_name} (v${d.version}) — ${buildSignedDownloadUrl(d.id, customer.id)}`
     );
     const reply = `Here are your ${category}:\n\n${lines.join('\n')}`;
     await CustomerModel.touchLastDownload(customer.id);
@@ -417,7 +417,7 @@ const ChatbotService = {
       documents: docs.map((d) => ({
         id: d.id,
         document_name: d.document_name,
-        download_url: `${env.baseUrl}/api/documents/${d.id}/download`
+        download_url: buildSignedDownloadUrl(d.id, customer.id)
       }))
     };
   },
@@ -428,7 +428,15 @@ const ChatbotService = {
     replyText,
     { intent, confidence = null, documentId = null, startTime, isFailed = false }
   ) {
-    await WhatsAppService.sendText(mobileNumber, replyText);
+    let delivery = null;
+    let deliveryStatus = 'sent';
+    try {
+      delivery = await WhatsAppService.sendText(mobileNumber, replyText);
+      deliveryStatus = delivery?.deliveryStatus || 'sent';
+    } catch (_err) {
+      deliveryStatus = 'failed';
+    }
+
     await ConversationModel.addMessage({
       conversation_id: conversationId,
       sender: 'bot',
@@ -437,7 +445,9 @@ const ChatbotService = {
       document_id: documentId,
       ai_confidence: confidence,
       response_time_ms: Date.now() - startTime,
-      is_failed_request: isFailed
+      is_failed_request: isFailed,
+      whatsapp_message_id: delivery?.messageId || null,
+      delivery_status: deliveryStatus
     });
   }
 };

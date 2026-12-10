@@ -1,8 +1,8 @@
 const env = require('../config/env');
+const ConversationModel = require('../models/conversationModel');
 const ChatbotService = require('../services/chatbotService');
 
 const ChatbotController = {
-  // Meta WhatsApp Webhook Verification (GET)
   verifyWebhook(req, res) {
     const mode = req.query['hub.mode'];
     const token = req.query['hub.verify_token'];
@@ -14,15 +14,22 @@ const ChatbotController = {
     return res.status(403).json({ success: false, message: 'Webhook verification failed' });
   },
 
-  // Meta WhatsApp Webhook Receiver (POST)
   async receiveWebhook(req, res, next) {
     try {
       const entry = req.body.entry?.[0];
       const change = entry?.changes?.[0]?.value;
-      const msg = change?.messages?.[0];
 
+      // Update delivery status when Meta sends status webhooks (sent / delivered / read / failed)
+      const statuses = Array.isArray(change?.statuses) ? change.statuses : [];
+      for (const st of statuses) {
+        if (st.id && st.status) {
+          await ConversationModel.updateDeliveryStatus(st.id, st.status).catch(() => {});
+        }
+      }
+
+      const msg = change?.messages?.[0];
       if (!msg) {
-        return res.status(200).json({ success: true, ignored: true });
+        return res.status(200).json({ success: true, statusesProcessed: statuses.length });
       }
 
       const from = msg.from;
@@ -35,7 +42,6 @@ const ChatbotController = {
     }
   },
 
-  // Demo-friendly endpoint to simulate WhatsApp messages from Postman / curl
   async simulateMessage(req, res, next) {
     try {
       const { mobile_number, message } = req.body;

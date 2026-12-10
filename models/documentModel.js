@@ -55,9 +55,11 @@ const DocumentModel = {
     }
 
     if (query) {
-      conditions.push('(LOWER(document_name) LIKE ? OR LOWER(COALESCE(sub_type, "")) LIKE ? OR LOWER(COALESCE(remarks, "")) LIKE ?)');
+      conditions.push(
+        '(LOWER(document_name) LIKE ? OR LOWER(COALESCE(sub_type, "")) LIKE ? OR LOWER(COALESCE(remarks, "")) LIKE ? OR LOWER(COALESCE(extracted_text, "")) LIKE ?)'
+      );
       const term = `%${query.toLowerCase()}%`;
-      params.push(term, term, term);
+      params.push(term, term, term, term);
     }
 
     const [rows] = await db.query(
@@ -69,12 +71,27 @@ const DocumentModel = {
     return rows;
   },
 
+  async findExpiringWithinDays(days = 7) {
+    const [rows] = await db.query(
+      `SELECT d.*, c.name AS customer_name, c.mobile_number, c.status AS customer_status
+       FROM documents d
+       JOIN customers c ON d.customer_id = c.id
+       WHERE d.expiry_date IS NOT NULL
+         AND d.expiry_date <= DATE_ADD(CURDATE(), INTERVAL ? DAY)
+         AND d.status != 'Pending'
+         AND c.status = 'Active'
+       ORDER BY d.expiry_date ASC`,
+      [Number(days)]
+    );
+    return rows;
+  },
+
   async create(data) {
     const [result] = await db.query(
       `INSERT INTO documents
         (customer_id, document_name, category, sub_type, file_name, file_path, file_size,
-         upload_date, expiry_date, version, remarks, uploaded_by, ai_index_status, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         upload_date, expiry_date, version, remarks, extracted_text, uploaded_by, ai_index_status, indexed_at, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         data.customer_id,
         data.document_name,
@@ -87,8 +104,10 @@ const DocumentModel = {
         data.expiry_date || null,
         data.version || '1.0',
         data.remarks || null,
+        data.extracted_text || null,
         data.uploaded_by || 'Admin',
         data.ai_index_status || 'Indexed',
+        data.indexed_at || new Date(),
         data.status || 'Available'
       ]
     );
@@ -107,17 +126,21 @@ const DocumentModel = {
         expiry_date = ?,
         version = ?,
         remarks = ?,
+        extracted_text = ?,
         ai_index_status = ?,
+        indexed_at = ?,
         status = ?
        WHERE id = ?`,
       [
         data.document_name ?? existing.document_name,
         data.category ?? existing.category,
         data.sub_type ?? existing.sub_type,
-        data.expiry_date ?? existing.expiry_date,
+        data.expiry_date !== undefined ? data.expiry_date : existing.expiry_date,
         data.version ?? existing.version,
-        data.remarks ?? existing.remarks,
+        data.remarks !== undefined ? data.remarks : existing.remarks,
+        data.extracted_text !== undefined ? data.extracted_text : existing.extracted_text,
         data.ai_index_status ?? existing.ai_index_status,
+        data.indexed_at !== undefined ? data.indexed_at : existing.indexed_at,
         data.status ?? existing.status,
         id
       ]

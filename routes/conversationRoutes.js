@@ -1,8 +1,11 @@
 const express = require('express');
 const ConversationController = require('../controllers/conversationController');
+const { requireAuth } = require('../middlewares/authMiddleware');
 const { requireFields } = require('../middlewares/validateMiddleware');
 
 const router = express.Router();
+
+router.use(requireAuth);
 
 router.get('/', ConversationController.list);
 router.get('/:id', ConversationController.getById);

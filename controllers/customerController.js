@@ -1,3 +1,5 @@
+const db = require('../config/db');
+const AuthLogModel = require('../models/authLogModel');
 const CustomerModel = require('../models/customerModel');
 
 const CustomerController = {
@@ -32,6 +34,78 @@ const CustomerController = {
         return res.status(404).json({ success: false, message: 'Customer not found' });
       }
       return res.json({ success: true, data: dashboard });
+    } catch (err) {
+      return next(err);
+    }
+  },
+
+  async getActivity(req, res, next) {
+    try {
+      const customer = await CustomerModel.findById(req.params.id);
+      if (!customer) {
+        return res.status(404).json({ success: false, message: 'Customer not found' });
+      }
+
+      const [docs] = await db.query(
+        'SELECT id, document_name, category, version, uploaded_by, created_at FROM documents WHERE customer_id = ? ORDER BY created_at DESC LIMIT 20',
+        [customer.id]
+      );
+      const [msgs] = await db.query(
+        `SELECT m.id, m.sender, m.message_text, m.intent, m.delivery_status, m.created_at
+         FROM messages m
+         JOIN conversations c ON m.conversation_id = c.id
+         WHERE c.customer_id = ?
+         ORDER BY m.created_at DESC
+         LIMIT 25`,
+        [customer.id]
+      );
+      const [notifs] = await db.query(
+        'SELECT id, event_type, title, message, delivery_status, created_at FROM notifications WHERE customer_id = ? ORDER BY created_at DESC LIMIT 20',
+        [customer.id]
+      );
+      const authLogs = await AuthLogModel.findByCustomer(customer.id, 15);
+
+      const timeline = [
+        ...docs.map((d) => ({
+          id: `doc-${d.id}`,
+          kind: 'Document',
+          title: `Uploaded ${d.document_name} (v${d.version})`,
+          detail: `${d.category} · By ${d.uploaded_by}`,
+          timestamp: d.created_at
+        })),
+        ...msgs.map((m) => ({
+          id: `msg-${m.id}`,
+          kind: 'WhatsApp',
+          title:
+            m.sender === 'customer'
+              ? 'Customer WhatsApp message'
+              : `Bot response (${m.intent || 'REPLY'} · ${m.delivery_status || 'sent'})`,
+          detail: String(m.message_text || '').slice(0, 140),
+          timestamp: m.created_at
+        })),
+        ...notifs.map((n) => ({
+          id: `notif-${n.id}`,
+          kind: 'Notification',
+          title: n.title,
+          detail: `${n.message} (${n.delivery_status || 'sent'})`,
+          timestamp: n.created_at
+        })),
+        ...authLogs.map((a) => ({
+          id: `auth-${a.id}`,
+          kind: 'Auth',
+          title: `${a.action} (${a.status})`,
+          detail: a.details || a.actor_identifier,
+          timestamp: a.created_at
+        }))
+      ]
+        .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
+        .slice(0, 35);
+
+      return res.json({
+        success: true,
+        count: timeline.length,
+        data: timeline
+      });
     } catch (err) {
       return next(err);
     }

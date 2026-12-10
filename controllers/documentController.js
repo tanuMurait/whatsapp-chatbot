@@ -3,6 +3,7 @@ const path = require('path');
 const DocumentModel = require('../models/documentModel');
 const CustomerModel = require('../models/customerModel');
 const NotificationService = require('../services/notificationService');
+const PdfExtractorService = require('../services/pdfExtractorService');
 
 const DocumentController = {
   async list(req, res, next) {
@@ -43,6 +44,8 @@ const DocumentController = {
         return res.status(404).json({ success: false, message: 'Customer not found' });
       }
 
+      const extracted = await PdfExtractorService.extractFromFile(req.file.path);
+
       const doc = await DocumentModel.create({
         customer_id: customer.id,
         document_name: req.body.document_name || req.file.originalname,
@@ -55,13 +58,16 @@ const DocumentController = {
         expiry_date: req.body.expiry_date || null,
         version: req.body.version || '1.0',
         remarks: req.body.remarks || null,
-        uploaded_by: req.body.uploaded_by || 'Admin',
-        ai_index_status: 'Indexed',
+        extracted_text: extracted.text || null,
+        uploaded_by: req.body.uploaded_by || req.user?.full_name || 'Admin',
+        ai_index_status: extracted.status,
+        indexed_at: new Date(),
         status: req.body.status || 'Available'
       });
 
       await NotificationService.notifyCustomer({
         customerId: customer.id,
+        mobileNumber: customer.mobile_number,
         eventType: 'DOCUMENT_UPLOADED',
         title: 'New Document Uploaded',
         message: `Your document "${doc.document_name}" (v${doc.version}) has been uploaded.`
@@ -86,6 +92,10 @@ const DocumentController = {
         return res.status(404).json({ success: false, message: 'Document not found' });
       }
 
+      if (req.downloadGrant?.customerId && Number(req.downloadGrant.customerId) !== Number(doc.customer_id)) {
+        return res.status(403).json({ success: false, message: 'Signed link does not match document owner' });
+      }
+
       const absolutePath = path.resolve(doc.file_path);
       if (!fs.existsSync(absolutePath)) {
         return res.status(404).json({ success: false, message: 'PDF file missing from storage' });
@@ -100,10 +110,37 @@ const DocumentController = {
 
   async update(req, res, next) {
     try {
-      const updated = await DocumentModel.update(req.params.id, req.body);
-      if (!updated) {
+      const existing = await DocumentModel.findById(req.params.id);
+      if (!existing) {
         return res.status(404).json({ success: false, message: 'Document not found' });
       }
+
+      const extracted = await PdfExtractorService.extractFromFile(existing.file_path);
+      const updated = await DocumentModel.update(req.params.id, {
+        ...req.body,
+        extracted_text: extracted.text || existing.extracted_text,
+        ai_index_status: extracted.status,
+        indexed_at: new Date()
+      });
+
+      return res.json({ success: true, data: updated });
+    } catch (err) {
+      return next(err);
+    }
+  },
+
+  async reindex(req, res, next) {
+    try {
+      const existing = await DocumentModel.findById(req.params.id);
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Document not found' });
+      }
+      const extracted = await PdfExtractorService.extractFromFile(existing.file_path);
+      const updated = await DocumentModel.update(req.params.id, {
+        extracted_text: extracted.text || null,
+        ai_index_status: extracted.status,
+        indexed_at: new Date()
+      });
       return res.json({ success: true, data: updated });
     } catch (err) {
       return next(err);
